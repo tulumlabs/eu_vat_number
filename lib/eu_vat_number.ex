@@ -1,7 +1,8 @@
 defmodule EuVatNumber do
   @moduledoc """
   Structural validation of EU VAT identification numbers and of Spain's NIF
-  in all its forms (no network).
+  in all its forms (no network), and generation of valid numbers for the
+  countries in `generatable_codes/0` (see `generate/2`).
 
   The first argument is a VIES VAT prefix code, not an ISO 3166 country code.
   They coincide for 26 of 27 EU member states; Greece uses `:EL` in the VIES
@@ -20,6 +21,8 @@ defmodule EuVatNumber do
   # NIE (X, Y, Z) and the NIFs AEAT assigns to natural persons (K, L, M).
   @es_lettered_person_regex ~r/^[KLMXYZ]\d{7}[A-Z]$/
   @es_cif_regex ~r/^[A-HJNP-SUVW]\d{7}[0-9A-J]$/
+
+  @generatable_codes [:ES]
 
   @type vies_code ::
           :AT
@@ -85,6 +88,119 @@ defmodule EuVatNumber do
   @doc "The 27 VIES codes `valid?/2` supports."
   @spec supported_codes() :: [vies_code]
   def supported_codes, do: @vies_codes
+
+  @doc """
+  The VIES codes `generate/2` and `space_size/2` support.
+
+      iex> EuVatNumber.generatable_codes()
+      [:ES]
+  """
+  @spec generatable_codes() :: [vies_code]
+  def generatable_codes, do: @generatable_codes
+
+  @doc """
+  A valid number for the VIES code `code`, bare like the numbers `valid?/2`
+  takes.
+
+  ## Index contract
+
+  For a given code and options, `:index` maps each integer in
+  `0..space_size(code, options) - 1` to exactly one valid number:
+
+    * every index in the space gives a number that `valid?/2` accepts;
+    * different indexes always give different numbers, so disjoint index
+      ranges give disjoint sets of numbers;
+    * the same index always gives the same number;
+    * an index outside the space, or one that is not an integer, raises
+      `ArgumentError`.
+
+  Indexes follow each country's documented order, not a shuffle. Without
+  `:index`, `generate/2` draws an index uniformly with `:rand` and maps it,
+  so seeding `:rand` repeats a run.
+
+  ## Options
+
+    * `:index` - the index to map, as above.
+    * `:type` - narrows the space for countries with several kinds of number.
+    * `:letter` - fixes the initial letter, for the types that allow it.
+
+  An unknown option, an option the code does not allow, or a code without a
+  generator (see `generatable_codes/0`) raises `ArgumentError`.
+
+  ## Spain (`:ES`)
+
+  `:type` is one of:
+
+    * `:dni` - index n is the DNI whose 8 digits are n, zero-padded, plus its
+      letter.
+    * `:nie` - X, then Y, then Z, each followed by 7 digits. `:letter` picks
+      one of `"X"`, `"Y"` or `"Z"`.
+    * `:natural` - the `:dni` space, then X, Y and Z, then K, L and M, each
+      followed by 7 digits. These numbers pass `es_natural_person?/1`.
+    * `:entity` - the 17 CIF letters in the order A to H, J, N, P to S, U, V
+      and W, each followed by 7 digits. `:letter` picks one. A letter whose
+      control may be a digit or a letter gets the digit.
+
+  Without `:type`, the `:natural` space comes first, then the `:entity` space.
+
+      iex> EuVatNumber.generate(:ES, type: :dni, index: 12_345_678)
+      "12345678Z"
+      iex> EuVatNumber.generate(:ES, type: :nie, letter: "X", index: 1_234_567)
+      "X1234567L"
+      iex> EuVatNumber.generate(:ES, type: :entity, letter: "B", index: 1_234_567)
+      "B12345674"
+      iex> EuVatNumber.generate(:ES, type: :natural, index: 100_000_000)
+      "X0000000T"
+      iex> EuVatNumber.valid?(:ES, EuVatNumber.generate(:ES))
+      true
+  """
+  @spec generate(vies_code, keyword) :: String.t()
+  def generate(code, options \\ []) when is_atom(code) and is_list(options) do
+    generator!(code)
+    options = Keyword.validate!(options, [:type, :letter, :index])
+    {index, options} = {Keyword.fetch(options, :index), Keyword.delete(options, :index)}
+    size = space_size(code, options)
+
+    index =
+      case index do
+        :error ->
+          :rand.uniform(size) - 1
+
+        {:ok, n} when is_integer(n) and n >= 0 and n < size ->
+          n
+
+        {:ok, other} ->
+          raise ArgumentError,
+                "index must be an integer in 0..#{size - 1}, got: #{inspect(other)}"
+      end
+
+    do_generate(code, options, index)
+  end
+
+  @doc """
+  How many numbers `generate/2` can give for `code` and `options`: its
+  indexes run from 0 to `space_size(code, options) - 1`. Takes the options
+  of `generate/2` except `:index`.
+
+      iex> EuVatNumber.space_size(:ES, type: :dni)
+      100_000_000
+      iex> EuVatNumber.space_size(:ES, type: :entity, letter: "B")
+      10_000_000
+      iex> EuVatNumber.space_size(:ES)
+      330_000_000
+  """
+  @spec space_size(vies_code, keyword) :: pos_integer
+  def space_size(code, options \\ []) when is_atom(code) and is_list(options) do
+    generator!(code)
+    do_space_size(code, Keyword.validate!(options, [:type, :letter]))
+  end
+
+  defp generator!(code) when code in @generatable_codes, do: :ok
+
+  defp generator!(code) do
+    raise ArgumentError,
+          "no generator for #{inspect(code)}; generatable codes: #{inspect(@generatable_codes)}"
+  end
 
   # ── Per-country dispatch ─────────────────────────────────────────────
   # Each VIES code in @vies_codes has its own do_valid?/2 clause below.
@@ -355,14 +471,16 @@ defmodule EuVatNumber do
   defp luhn?(binary), do: rem(luhn_sum(binary), 10) == 0
 
   # ── Spain checksum helpers ───────────────────────────────────────────
+  # Each helper computes the control character, so validation and
+  # generation share one algorithm.
 
   # DNI: mod-23 of the 8-digit body indexes into "TRWAGMYFPDXBNJZSQVHLCKE"
   # https://en.wikipedia.org/wiki/Documento_Nacional_de_Identidad_(Spain)#Number_and_letter
   @dni_letters "TRWAGMYFPDXBNJZSQVHLCKE"
-  defp es_dni_checksum?(<<digits::binary-size(8), letter::binary-size(1)>>) do
-    expected = String.at(@dni_letters, rem(String.to_integer(digits), 23))
-    letter == expected
-  end
+  defp es_dni_checksum?(<<digits::binary-size(8), letter::binary-size(1)>>),
+    do: letter == es_dni_letter(digits)
+
+  defp es_dni_letter(digits), do: String.at(@dni_letters, rem(String.to_integer(digits), 23))
 
   # NIE and K/L/M NIF: the DNI check over the 7 digits, led by the initial
   # letter's weight: 0, 1 or 2 for a NIE's X, Y or Z, and none (0) for K, L
@@ -372,7 +490,12 @@ defmodule EuVatNumber do
   # dígitos del DNI o los siete dígitos siguientes a la letra inicial en el
   # resto de los casos"; only X, Y and Z add a weight.
   # https://www.caib.es/sites/civitasmanualsisuport/f/41519
-  defp es_lettered_person_checksum?(<<prefix::binary-size(1), rest::binary>>) do
+  defp es_lettered_person_checksum?(
+         <<prefix::binary-size(1), digits::binary-size(7), letter::binary-size(1)>>
+       ),
+       do: letter == es_lettered_person_letter(prefix, digits)
+
+  defp es_lettered_person_letter(prefix, digits) do
     weight =
       case prefix do
         "Y" -> "1"
@@ -380,24 +503,87 @@ defmodule EuVatNumber do
         _x_k_l_or_m -> "0"
       end
 
-    es_dni_checksum?(weight <> rest)
+    es_dni_letter(weight <> digits)
   end
 
   # CIF: Luhn checksum over the 7-digit body; control char is digit or
   # letter depending on the first letter category.
   # https://en.wikipedia.org/wiki/VAT_identification_number
-  defp es_cif_checksum?(<<first::binary-size(1), body::binary-size(7), control::binary-size(1)>>) do
+  defp es_cif_checksum?(<<first::binary-size(1), body::binary-size(7), control::binary-size(1)>>),
+    do: control in es_cif_controls(first, body)
+
+  # The control characters an entity's NIF accepts, the digit first when
+  # both a digit and a letter are allowed.
+  defp es_cif_controls(first, body) do
     sum = luhn_sum(body <> "0")
     check = rem(10 - rem(sum, 10), 10)
     check_digit = Integer.to_string(check)
     check_letter = String.at("JABCDEFGHI", check)
 
     cond do
-      first in ~w(A B E H) -> control == check_digit
-      first in ~w(P Q R S N W) -> control == check_letter
-      true -> control == check_digit or control == check_letter
+      first in ~w(A B E H) -> [check_digit]
+      first in ~w(P Q R S N W) -> [check_letter]
+      true -> [check_digit, check_letter]
     end
   end
+
+  # ── Spain generation ─────────────────────────────────────────────────
+  # A space is a list of blocks {prefix, width}, in index order. A block
+  # holds the prefix followed by every `width`-digit body in ascending
+  # order, each closed by its control character.
+
+  @es_types [:dni, :nie, :natural, :entity]
+  @es_nie_letters ~w(X Y Z)
+  @es_entity_letters ~w(A B C D E F G H J N P Q R S U V W)
+
+  defp do_space_size(:ES, options) do
+    options |> es_blocks() |> Enum.map(fn {_prefix, width} -> 10 ** width end) |> Enum.sum()
+  end
+
+  defp do_generate(:ES, options, index), do: es_generate(es_blocks(options), index)
+
+  defp es_generate([{prefix, width} | blocks], index) do
+    if index < 10 ** width do
+      digits = index |> Integer.to_string() |> String.pad_leading(width, "0")
+      prefix <> digits <> es_control(prefix, digits)
+    else
+      es_generate(blocks, index - 10 ** width)
+    end
+  end
+
+  defp es_control("", digits), do: es_dni_letter(digits)
+
+  defp es_control(prefix, digits) when prefix in ~w(X Y Z K L M),
+    do: es_lettered_person_letter(prefix, digits)
+
+  defp es_control(prefix, digits), do: hd(es_cif_controls(prefix, digits))
+
+  defp es_blocks(options), do: es_blocks(options[:type], Keyword.fetch(options, :letter))
+
+  defp es_blocks(type, _letter) when not is_nil(type) and type not in @es_types do
+    raise ArgumentError,
+          "unknown :type #{inspect(type)} for :ES; expected one of #{inspect(@es_types)}"
+  end
+
+  defp es_blocks(nil, :error), do: es_blocks(:natural, :error) ++ es_blocks(:entity, :error)
+  defp es_blocks(:dni, :error), do: [{"", 8}]
+  defp es_blocks(:nie, :error), do: for(letter <- @es_nie_letters, do: {letter, 7})
+  defp es_blocks(:nie, {:ok, letter}) when letter in @es_nie_letters, do: [{letter, 7}]
+  defp es_blocks(:natural, :error), do: [{"", 8} | for(l <- ~w(X Y Z K L M), do: {l, 7})]
+  defp es_blocks(:entity, :error), do: for(letter <- @es_entity_letters, do: {letter, 7})
+  defp es_blocks(:entity, {:ok, letter}) when letter in @es_entity_letters, do: [{letter, 7}]
+  defp es_blocks(type, {:ok, letter}), do: raise(ArgumentError, es_letter_error(type, letter))
+
+  defp es_letter_error(:nie, letter),
+    do:
+      "letter #{inspect(letter)} is not a NIE letter; expected one of #{inspect(@es_nie_letters)}"
+
+  defp es_letter_error(:entity, letter),
+    do:
+      "letter #{inspect(letter)} is not an entity letter; expected one of #{inspect(@es_entity_letters)}"
+
+  defp es_letter_error(type, _letter),
+    do: ":letter is allowed only with type: :nie or type: :entity, got type: #{inspect(type)}"
 
   # ── France checksum helpers ──────────────────────────────────────────
   # FR: old format (numeric 2-char key) has a published checksum;

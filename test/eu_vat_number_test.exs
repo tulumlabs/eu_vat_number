@@ -68,6 +68,181 @@ defmodule EuVatNumberTest do
     end
   end
 
+  describe "generatable_codes/0" do
+    test "is a subset of supported_codes/0" do
+      assert EuVatNumber.generatable_codes() -- EuVatNumber.supported_codes() == []
+    end
+  end
+
+  describe "generate/2 — :ES index contract" do
+    @nie_letters ~w(X Y Z)
+    @entity_letters ~w(A B C D E F G H J N P Q R S U V W)
+
+    @option_sets [[]] ++
+                   [[type: :dni], [type: :nie], [type: :natural], [type: :entity]] ++
+                   for(l <- @nie_letters, do: [type: :nie, letter: l]) ++
+                   for(l <- @entity_letters, do: [type: :entity, letter: l])
+
+    # Index 0, the last index, every block boundary (blocks hold 10^7 or 10^8
+    # numbers) and 2_000 random indexes, seeded so a failure repeats.
+    defp sample_indexes(size) do
+      :rand.seed(:exsss, {1, 2, 3})
+
+      boundaries =
+        for b <- 0..div(size, 10_000_000),
+            i <- [b * 10_000_000 - 1, b * 10_000_000],
+            i in 0..(size - 1)//1,
+            do: i
+
+      Enum.uniq([0, size - 1] ++ boundaries ++ for(_ <- 1..2_000, do: :rand.uniform(size) - 1))
+    end
+
+    test "every sampled index gives a valid number, distinct per index and repeatable" do
+      for options <- @option_sets do
+        size = EuVatNumber.space_size(:ES, options)
+        indexes = sample_indexes(size)
+        numbers = Enum.map(indexes, &EuVatNumber.generate(:ES, [index: &1] ++ options))
+
+        for n <- numbers do
+          assert EuVatNumber.valid?(:ES, n), "#{inspect(options)} gave invalid #{n}"
+        end
+
+        assert length(Enum.uniq(numbers)) == length(indexes),
+               "#{inspect(options)} gave the same number for different indexes"
+
+        assert numbers == Enum.map(indexes, &EuVatNumber.generate(:ES, [index: &1] ++ options))
+      end
+    end
+
+    test "natural numbers are natural persons' NIFs and entity numbers are not" do
+      for options <- @option_sets,
+          index <- sample_indexes(EuVatNumber.space_size(:ES, options)) do
+        n = EuVatNumber.generate(:ES, [index: index] ++ options)
+
+        case options[:type] do
+          type when type in [:dni, :nie, :natural] -> assert EuVatNumber.es_natural_person?(n)
+          :entity -> refute EuVatNumber.es_natural_person?(n)
+          nil -> :ok
+        end
+      end
+    end
+
+    test "matches the README's examples" do
+      assert EuVatNumber.generate(:ES, type: :dni, index: 12_345_678) == "12345678Z"
+      assert EuVatNumber.generate(:ES, type: :nie, letter: "X", index: 1_234_567) == "X1234567L"
+
+      assert EuVatNumber.generate(:ES, type: :entity, letter: "B", index: 1_234_567) ==
+               "B12345674"
+    end
+
+    test "space sizes" do
+      assert EuVatNumber.space_size(:ES, type: :dni) == 100_000_000
+      assert EuVatNumber.space_size(:ES, type: :nie) == 30_000_000
+      assert EuVatNumber.space_size(:ES, type: :nie, letter: "Y") == 10_000_000
+      assert EuVatNumber.space_size(:ES, type: :natural) == 160_000_000
+      assert EuVatNumber.space_size(:ES, type: :entity) == 170_000_000
+      assert EuVatNumber.space_size(:ES, type: :entity, letter: "W") == 10_000_000
+      assert EuVatNumber.space_size(:ES) == 330_000_000
+    end
+
+    test "follows the documented order" do
+      gen = &EuVatNumber.generate(:ES, &1)
+
+      assert gen.(type: :dni, index: 0) == "00000000T"
+      assert gen.(type: :dni, index: 99_999_999) == "99999999R"
+
+      # Each letter's block is the corresponding slice of the bigger spaces.
+      for {letter, k} <- Enum.with_index(@nie_letters), j <- [0, 1_234_567, 9_999_999] do
+        expected = gen.(type: :nie, letter: letter, index: j)
+        assert gen.(type: :nie, index: k * 10_000_000 + j) == expected
+        assert gen.(type: :natural, index: 100_000_000 + k * 10_000_000 + j) == expected
+      end
+
+      for {letter, k} <- Enum.with_index(~w(K L M)), j <- [0, 1_234_567, 9_999_999] do
+        number = gen.(type: :natural, index: 130_000_000 + k * 10_000_000 + j)
+        assert number == letter <> String.pad_leading("#{j}", 7, "0") <> String.last(number)
+      end
+
+      for {letter, k} <- Enum.with_index(@entity_letters), j <- [0, 1_234_567, 9_999_999] do
+        expected = gen.(type: :entity, letter: letter, index: j)
+        assert String.slice(expected, 0, 8) == letter <> String.pad_leading("#{j}", 7, "0")
+        assert gen.(type: :entity, index: k * 10_000_000 + j) == expected
+        assert gen.(index: 160_000_000 + k * 10_000_000 + j) == expected
+      end
+
+      for i <- [0, 12_345_678, 99_999_999] do
+        assert gen.(type: :natural, index: i) == gen.(type: :dni, index: i)
+      end
+
+      for i <- [0, 12_345_678, 100_000_000, 159_999_999] do
+        assert gen.(index: i) == gen.(type: :natural, index: i)
+      end
+    end
+
+    test "an entity whose control may be a digit or a letter gets the digit" do
+      for letter <- @entity_letters, j <- [0, 1_234_567, 7_654_321, 9_999_999] do
+        control = String.last(EuVatNumber.generate(:ES, type: :entity, letter: letter, index: j))
+        digit? = control =~ ~r/^\d$/
+        assert digit? == letter not in ~w(N P Q R S W), "#{letter} got control #{control}"
+      end
+    end
+
+    test "without :index, draws from :rand, so a seed repeats the run" do
+      run = fn ->
+        :rand.seed(:exsss, {4, 5, 6})
+        for options <- @option_sets, do: EuVatNumber.generate(:ES, options)
+      end
+
+      numbers = run.()
+      assert numbers == run.()
+      assert Enum.all?(numbers, &EuVatNumber.valid?(:ES, &1))
+    end
+  end
+
+  describe "generate/2 and space_size/2 — errors" do
+    test "an index outside the space or not an integer raises" do
+      for options <- [[], [type: :dni], [type: :entity, letter: "B"]] do
+        size = EuVatNumber.space_size(:ES, options)
+
+        for index <- [-1, size, 1.0, "0", nil] do
+          assert_raise ArgumentError, fn ->
+            EuVatNumber.generate(:ES, [index: index] ++ options)
+          end
+        end
+      end
+    end
+
+    test "an unknown option or type raises" do
+      assert_raise ArgumentError, fn -> EuVatNumber.generate(:ES, kind: :dni) end
+      assert_raise ArgumentError, fn -> EuVatNumber.generate(:ES, type: :cif) end
+      assert_raise ArgumentError, fn -> EuVatNumber.space_size(:ES, index: 0) end
+      assert_raise ArgumentError, fn -> EuVatNumber.space_size(:ES, type: :person) end
+    end
+
+    test "a bad letter or a letter on a type without letters raises" do
+      for options <- [
+            [type: :nie, letter: "K"],
+            [type: :nie, letter: "x"],
+            [type: :entity, letter: "I"],
+            [type: :entity, letter: "X"],
+            [type: :entity, letter: :B],
+            [type: :dni, letter: "X"],
+            [type: :natural, letter: "K"],
+            [letter: "B"]
+          ] do
+        assert_raise ArgumentError, fn -> EuVatNumber.generate(:ES, options) end
+        assert_raise ArgumentError, fn -> EuVatNumber.space_size(:ES, options) end
+      end
+    end
+
+    test "a country without a generator raises" do
+      for code <- [:DE, :GR, :XX] do
+        assert_raise ArgumentError, ~r/no generator/, fn -> EuVatNumber.generate(code) end
+        assert_raise ArgumentError, ~r/no generator/, fn -> EuVatNumber.space_size(code) end
+      end
+    end
+  end
+
   describe "valid?/2 — :ES DNI" do
     test "accepts valid DNIs" do
       for n <- ~w(12345678Z 00000000T 99999999R 00000010X) do
