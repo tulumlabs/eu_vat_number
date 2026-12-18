@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb to build and test this library: installs Erlang/OTP and
+# Elixir from Hex.pm's prebuilt binaries, then fetches and compiles the deps.
+# Idempotent: a warm run skips downloads and only confirms deps are current.
+set -euo pipefail
+
+OTP_VERSION=29.2
+ELIXIR_VERSION=1.20.5
+ELIXIR_OTP=29
+# SHA-256 from https://builds.hex.pm/builds/otp/<arch>/ubuntu-22.04/builds.txt
+# and https://builds.hex.pm/builds/elixir/builds.txt
+OTP_SHA256_arm64=a8126b81fb8254f2c2283e56a442b4a132941583ffa25201472d3e4e152eb283
+OTP_SHA256_amd64=903bfd16b09b1e37eab92b22d838672fd07f1c7ea859dece4146f0b3e408894c
+ELIXIR_SHA256=f424d6f0bb710a1d4898f2645d8ad6cab3f5eab8d71848c0dda2579d3a8e8a06
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+install_root="$HOME/.elixir-install/installs"
+otp_dir="$install_root/otp/$OTP_VERSION"
+elixir_dir="$install_root/elixir/$ELIXIR_VERSION-otp-$ELIXIR_OTP"
+
+step() {
+  local name=$1 start=$SECONDS
+  shift
+  echo "==> $name"
+  "$@"
+  echo "<== $name ($((SECONDS - start))s)"
+}
+
+download() { # url sha256 dest
+  curl -fsSL --compressed --retry 3 -o "$3" "$1"
+  echo "$2  $3" | sha256sum -c --quiet -
+}
+
+install_system_packages() {
+  local missing=()
+  for pkg in curl unzip ca-certificates libncurses6; do
+    dpkg -s "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+  done
+  if ((${#missing[@]})); then
+    sudo apt-get update -qq
+    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}"
+  fi
+}
+
+install_otp() {
+  [[ -x "$otp_dir/bin/erl" ]] && return
+  local arch sha tmp
+  case "$(uname -m)" in
+    aarch64) arch=arm64 sha=$OTP_SHA256_arm64 ;;
+    x86_64) arch=amd64 sha=$OTP_SHA256_amd64 ;;
+    *) echo "unsupported architecture $(uname -m)" >&2; exit 1 ;;
+  esac
+  tmp="$(mktemp -d)"
+  download "https://builds.hex.pm/builds/otp/$arch/ubuntu-22.04/OTP-$OTP_VERSION.tar.gz" "$sha" "$tmp/otp.tar.gz"
+  rm -rf "$otp_dir" && mkdir -p "$otp_dir"
+  tar xzf "$tmp/otp.tar.gz" --strip-components 1 -C "$otp_dir"
+  (cd "$otp_dir" && ./Install -sasl "$PWD" >/dev/null)
+  rm -rf "$tmp"
+}
+
+install_elixir() {
+  [[ -x "$elixir_dir/bin/elixir" ]] && return
+  local tmp
+  tmp="$(mktemp -d)"
+  download "https://builds.hex.pm/builds/elixir/v$ELIXIR_VERSION-otp-$ELIXIR_OTP.zip" "$ELIXIR_SHA256" "$tmp/elixir.zip"
+  rm -rf "$elixir_dir" && mkdir -p "$elixir_dir"
+  unzip -q "$tmp/elixir.zip" -d "$elixir_dir"
+  rm -rf "$tmp"
+}
+
+# Puts the toolchain on PATH for Amp, agent shells, and services. Amp keeps the
+# PATH directories that setup adds to the login profile in its snapshot.
+persist_path() {
+  local marker="# eu_vat_number: Erlang/OTP and Elixir"
+  local line="export PATH=\"$elixir_dir/bin:$otp_dir/bin:\$PATH\""
+  for profile in "$HOME/.bash_profile" "$HOME/.profile" "$HOME/.bashrc"; do
+    grep -Fqx "$marker" "$profile" 2>/dev/null && continue
+    printf '\n%s\n%s\n' "$marker" "$line" >>"$profile"
+  done
+}
+
+install_hex() {
+  compgen -G "$HOME/.mix/archives/hex-*" >/dev/null && return
+  mix local.hex --force
+}
+
+compile_deps() {
+  cd "$repo_root"
+  mix deps.get
+  MIX_ENV=dev mix compile
+  MIX_ENV=test mix compile
+}
+
+step "system packages" install_system_packages
+step "Erlang/OTP $OTP_VERSION" install_otp
+step "Elixir $ELIXIR_VERSION" install_elixir
+export PATH="$elixir_dir/bin:$otp_dir/bin:$PATH"
+step "persist PATH" persist_path
+step "Hex" install_hex
+step "deps and compile" compile_deps

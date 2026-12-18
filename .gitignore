@@ -22,3 +22,6 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 eu_vat_number-*.tar
 
+
+# Amp orb portal registrations.
+.amp/portals/*
